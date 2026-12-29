@@ -86,6 +86,7 @@ export function AdminDashboard() {
   const [newPhone, setNewPhone] = useState('');
   const [newSimulated, setNewSimulated] = useState(false);
   const [roomCreateBusy, setRoomCreateBusy] = useState(false);
+  const [roomCreateMsg, setRoomCreateMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Édition chambre / changement d'email occupant
   const [editDraft, setEditDraft] = useState<RoomEditDraft | null>(null);
@@ -364,18 +365,27 @@ export function AdminDashboard() {
     const sb = getSupabase();
     if (!sb || !userId) return;
     const { data: sess } = await sb.auth.getSession();
-    const token = sess.session?.access_token;
+    let token = sess.session?.access_token;
     if (!token) {
-      showNotice('err', 'Session expirée, reconnecte-toi.');
+      const refreshed = await sb.auth.refreshSession();
+      token = refreshed.data.session?.access_token;
+    }
+    if (!token) {
+      const msg = 'Session expirée, reconnecte-toi.';
+      setRoomCreateMsg({ type: 'err', text: msg });
+      showNotice('err', msg);
       return;
     }
 
     const quotaVal = Number(newQuota);
     if (!Number.isFinite(quotaVal) || quotaVal <= 0) {
-      showNotice('err', 'Le quota mensuel doit être > 0 kWh.');
+      const msg = 'Le quota mensuel doit être > 0 kWh.';
+      setRoomCreateMsg({ type: 'err', text: msg });
+      showNotice('err', msg);
       return;
     }
 
+    setRoomCreateMsg(null);
     setRoomCreateBusy(true);
     try {
       const res = await fetch('/api/admin/rooms', {
@@ -399,7 +409,9 @@ export function AdminDashboard() {
       });
       const data = (await res.json()) as { error?: string; invited?: boolean };
       if (!res.ok) {
-        showNotice('err', data.error ?? 'Échec de création de la chambre.');
+        const msg = `Erreur ${res.status} : ${data.error ?? 'Échec de création de la chambre.'}`;
+        setRoomCreateMsg({ type: 'err', text: msg });
+        showNotice('err', msg);
         return;
       }
       setNewRoomLabel('');
@@ -408,15 +420,16 @@ export function AdminDashboard() {
       setNewPassword('');
       setNewFullName('');
       setNewPhone('');
-      showNotice(
-        'ok',
-        data.invited
-          ? 'Chambre créée — invitation envoyée par email à l’étudiant.'
-          : 'Chambre créée et liée au compte étudiant.'
-      );
+      const okMsg = data.invited
+        ? 'Chambre créée — invitation envoyée par email à l’étudiant.'
+        : 'Chambre créée et liée au compte étudiant.';
+      setRoomCreateMsg({ type: 'ok', text: okMsg });
+      showNotice('ok', okMsg);
       void loadAll(userId);
     } catch {
-      showNotice('err', 'Erreur réseau lors de la création de la chambre.');
+      const msg = 'Erreur réseau lors de la création de la chambre.';
+      setRoomCreateMsg({ type: 'err', text: msg });
+      showNotice('err', msg);
     } finally {
       setRoomCreateBusy(false);
     }
@@ -1166,6 +1179,8 @@ export function AdminDashboard() {
                   </label>
                   <input
                     id="rm-uid"
+                    name="meter_device_uid"
+                    autoComplete="off"
                     value={newDeviceUid}
                     onChange={(e) => setNewDeviceUid(e.target.value)}
                     placeholder="Auto-généré si vide"
@@ -1194,6 +1209,8 @@ export function AdminDashboard() {
                   </label>
                   <input
                     id="rm-pwd"
+                    name="student_initial_password"
+                    autoComplete="new-password"
                     type="password"
                     minLength={6}
                     value={newPassword}
@@ -1238,6 +1255,18 @@ export function AdminDashboard() {
                   />
                   Compteur simulé (hors ESP32 réel)
                 </label>
+
+                {roomCreateMsg && (
+                  <p
+                    className={`rounded-xl px-3 py-2 border break-words ${
+                      roomCreateMsg.type === 'ok'
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                        : 'border-red-200 bg-red-50 text-red-700'
+                    }`}
+                  >
+                    {roomCreateMsg.text}
+                  </p>
+                )}
 
                 <button
                   type="submit"

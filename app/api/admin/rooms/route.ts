@@ -1,44 +1,77 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createClient } from '@supabase/supabase-js';
-
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-function createAdminClient() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !serviceKey) {
+function getPublicEnv() {
+  const url = (process.env.NEXT_PUBLIC_SUPABASE_URL ?? '').trim();
+  const anonKey = (process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? '').trim();
+  if (!url || !anonKey) {
     throw new Error(
-      'Variables serveur manquantes : NEXT_PUBLIC_SUPABASE_URL et SUPABASE_SERVICE_ROLE_KEY.'
+      'Variables publiques manquantes : NEXT_PUBLIC_SUPABASE_URL / NEXT_PUBLIC_SUPABASE_ANON_KEY.'
     );
   }
-  return createClient(url, serviceKey, {
+  return { url, anonKey };
+}
+
+function describeKeyKind(key: string): string {
+  if (!key) return 'absente';
+  if (key.startsWith('sb_secret_')) return 'sb_secret';
+  if (key.startsWith('sb_publishable_')) return 'ERREUR: cle publishable au lieu de secret';
+  if (key.startsWith('eyJ')) return 'legacy_jwt';
+  return 'format_inconnu';
+}
+
+function formatAdminErr(step: string, message: string, keyKind: string): string {
+  return `[${step}] ${message} (clé serveur: ${keyKind})`;
+}
+
+function createUserClient(token: string) {
+  const { url, anonKey } = getPublicEnv();
+  return createClient(url, anonKey, {
     auth: { persistSession: false, autoRefreshToken: false },
+    global: { headers: { Authorization: `Bearer ${token}` } },
   });
 }
 
-async function requireTechAdmin(
-  req: NextRequest,
-  supabaseAdmin: ReturnType<typeof createAdminClient>
-) {
+function createAdminClient() {
+  const { url } = getPublicEnv();
+  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY ?? '').trim();
+  if (!serviceKey) {
+    throw new Error('Variable serveur manquante : SUPABASE_SERVICE_ROLE_KEY.');
+  }
+  const client = createClient(url, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  return { client, keyKind: describeKeyKind(serviceKey) };
+}
+
+async function requireTechAdmin(req: NextRequest) {
   const authHeader = req.headers.get('authorization') ?? '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   if (!token) {
-    return { error: 'Authentification requise.', status: 401 as const };
+    return { error: 'Authentification requise (en-tête Bearer absent).', status: 401 as const };
   }
 
-  const { data: userData, error: userErr } = await supabaseAdmin.auth.getUser(token);
+  const userClient = createUserClient(token);
+  const { data: userData, error: userErr } = await userClient.auth.getUser(token);
   if (userErr || !userData.user) {
-    return { error: 'Session invalide ou expirée.', status: 401 as const };
+    return {
+      error: `Session invalide ou expirée (${userErr?.message ?? 'utilisateur introuvable'}).`,
+      status: 401 as const,
+    };
   }
 
-  const { data: prof, error: profErr } = await supabaseAdmin
+  const { data: prof, error: profErr } = await userClient
     .from('profiles')
     .select('role')
     .eq('id', userData.user.id)
     .maybeSingle();
 
-  if (profErr || prof?.role !== 'tech_admin') {
+  if (profErr) {
+    return { error: `Lecture profil impossible (${profErr.message}).`, status: 500 as const };
+  }
+  if (prof?.role !== 'tech_admin') {
     return { error: 'Accès réservé au rôle tech_admin.', status: 403 as const };
   }
 
@@ -46,7 +79,8 @@ async function requireTechAdmin(
 }
 
 async function findUserByEmail(
-  supabaseAdmin: ReturnType<typeof createAdminClient>,
+  supabaseAdmin: SupabaseClient,
+  keyKind: string,
   email: string
 ) {
   const target = email.toLowerCase();
@@ -55,7 +89,9 @@ async function findUserByEmail(
       page,
       perPage: 1000,
     });
-    if (error) throw error;
+    if (error) {
+      throw new Error(formatAdminErr('listUsers', error.message, keyKind));
+    }
     const found = data.users.find((u) => u.email?.toLowerCase() === target);
     if (found) return found;
     if (data.users.length < 1000) break;
@@ -64,7 +100,8 @@ async function findUserByEmail(
 }
 
 async function ensureStudentAccount(
-  supabaseAdmin: ReturnType<typeof createAdminClient>,
+  supabaseAdmin: SupabaseClient,
+  keyKind: string,
   params: {
     email: string;
     password?: string;
@@ -79,7 +116,7 @@ async function ensureStudentAccount(
     throw new Error('Adresse email étudiante invalide.');
   }
 
-  let user = await findUserByEmail(supabaseAdmin, email);
+  let user = await findUserByEmail(supabaseAdmin, keyKind, email);
   let invited = false;
 
   if (!user) {
@@ -95,7 +132,9 @@ async function ensureStudentAccount(
         user_metadata: params.fullName ? { full_name: params.fullName } : undefined,
       });
       if (error || !data.user) {
-        throw new Error(error?.message || 'Impossible de créer le compte étudiant.');
+        throw new Error(
+          formatAdminErr('createUser', error?.message || 'Impossible de créer le compte.', keyKind)
+        );
       }
       user = data.user;
     } else {
@@ -103,7 +142,13 @@ async function ensureStudentAccount(
         data: params.fullName ? { full_name: params.fullName } : undefined,
       });
       if (error || !data.user) {
-        throw new Error(error?.message || 'Impossible d’inviter cet email étudiant.');
+        throw new Error(
+          formatAdminErr(
+            'inviteUserByEmail',
+            error?.message || 'Impossible d’inviter cet email (essaie avec un mot de passe initial).',
+            keyKind
+          )
+        );
       }
       user = data.user;
       invited = true;
@@ -131,7 +176,7 @@ async function ensureStudentAccount(
   );
 
   if (profErr) {
-    throw new Error(`Compte trouvé mais profil non mis à jour : ${profErr.message}`);
+    throw new Error(formatAdminErr('profiles.upsert', profErr.message, keyKind));
   }
 
   return { userId: user.id, email, invited };
@@ -139,12 +184,12 @@ async function ensureStudentAccount(
 
 export async function GET(req: NextRequest) {
   try {
-    const supabaseAdmin = createAdminClient();
-    const auth = await requireTechAdmin(req, supabaseAdmin);
+    const auth = await requireTechAdmin(req);
     if ('error' in auth) {
       return NextResponse.json({ error: auth.error }, { status: auth.status });
     }
 
+    const { client: supabaseAdmin, keyKind } = createAdminClient();
     const { data, error } = await supabaseAdmin
       .from('meters')
       .select(
@@ -154,7 +199,10 @@ export async function GET(req: NextRequest) {
       .order('room_label', { ascending: true });
 
     if (error) {
-      return NextResponse.json({ error: error.message }, { status: 500 });
+      return NextResponse.json(
+        { error: formatAdminErr('meters.select', error.message, keyKind) },
+        { status: 500 }
+      );
     }
 
     return NextResponse.json({ rooms: data ?? [] });
@@ -166,12 +214,12 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const supabaseAdmin = createAdminClient();
-    const auth = await requireTechAdmin(req, supabaseAdmin);
+    const auth = await requireTechAdmin(req);
     if ('error' in auth) {
       return NextResponse.json({ error: auth.error }, { status: auth.status });
     }
 
+    const { client: supabaseAdmin, keyKind } = createAdminClient();
     const body = await req.json();
     const building = String(body.building ?? '').trim();
     const roomLabel = String(body.room_label ?? '').trim();
@@ -200,7 +248,7 @@ export async function POST(req: NextRequest) {
     const deviceUid = String(body.device_uid ?? '').trim() || defaultUid;
     const label = String(body.label ?? '').trim() || `${building} · ${roomLabel}`;
 
-    const account = await ensureStudentAccount(supabaseAdmin, {
+    const account = await ensureStudentAccount(supabaseAdmin, keyKind, {
       email,
       password,
       fullName,
@@ -232,7 +280,10 @@ export async function POST(req: NextRequest) {
       .single();
 
     if (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
+      return NextResponse.json(
+        { error: formatAdminErr('meters.insert', error.message, keyKind) },
+        { status: 400 }
+      );
     }
 
     return NextResponse.json({ room: data, invited: account.invited }, { status: 201 });
@@ -244,12 +295,12 @@ export async function POST(req: NextRequest) {
 
 export async function PATCH(req: NextRequest) {
   try {
-    const supabaseAdmin = createAdminClient();
-    const auth = await requireTechAdmin(req, supabaseAdmin);
+    const auth = await requireTechAdmin(req);
     if ('error' in auth) {
       return NextResponse.json({ error: auth.error }, { status: auth.status });
     }
 
+    const { client: supabaseAdmin, keyKind } = createAdminClient();
     const body = await req.json();
     const meterId = String(body.meter_id ?? '').trim();
     if (!meterId) {
@@ -263,7 +314,10 @@ export async function PATCH(req: NextRequest) {
       .single();
 
     if (fetchErr || !current) {
-      return NextResponse.json({ error: 'Chambre introuvable.' }, { status: 404 });
+      return NextResponse.json(
+        { error: formatAdminErr('meters.fetch', fetchErr?.message || 'Chambre introuvable.', keyKind) },
+        { status: 404 }
+      );
     }
 
     const building = body.building !== undefined ? String(body.building).trim() : current.building;
@@ -286,7 +340,7 @@ export async function PATCH(req: NextRequest) {
 
     let invited = false;
     if (body.email !== undefined && String(body.email).trim() !== '') {
-      const account = await ensureStudentAccount(supabaseAdmin, {
+      const account = await ensureStudentAccount(supabaseAdmin, keyKind, {
         email: String(body.email),
         password: body.password ? String(body.password) : undefined,
         fullName: body.full_name ? String(body.full_name) : undefined,
@@ -307,7 +361,10 @@ export async function PATCH(req: NextRequest) {
       .single();
 
     if (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
+      return NextResponse.json(
+        { error: formatAdminErr('meters.update', error.message, keyKind) },
+        { status: 400 }
+      );
     }
 
     return NextResponse.json({ room: data, invited });
