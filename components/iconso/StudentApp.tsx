@@ -492,13 +492,7 @@ export function StudentApp() {
 
           <div className="flex items-center gap-1.5 shrink-0">
             {profile?.role === 'tech_admin' && (
-              <Link
-                href="/admin"
-                className="inline-flex items-center gap-1 border border-neutral-200 rounded-lg px-2.5 py-1.5 text-xs font-medium hover:bg-neutral-50"
-              >
-                <ShieldIcon className="w-3.5 h-3.5" />
-                Admin
-              </Link>
+              null
             )}
             <button
               type="button"
