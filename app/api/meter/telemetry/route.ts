@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import webpush from 'web-push';
+import * as webpush from 'web-push';
 
 const CIRCUIT_CODES = ['lighting', 'fan', 'outlets'] as const;
 type CircuitCode = (typeof CIRCUIT_CODES)[number];
