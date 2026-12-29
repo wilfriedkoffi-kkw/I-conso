@@ -266,7 +266,7 @@ export async function POST(req: NextRequest) {
       device_uid: deviceUid,
       monthly_quota_kwh: quotaRaw,
       balance_kwh: quotaRaw,
-      phone_sms: phone || null,
+      phone_sms: phone || '',
       is_simulated: Boolean(body.is_simulated ?? false),
     };
     if (body.zone_type) {
@@ -328,7 +328,7 @@ export async function PATCH(req: NextRequest) {
     if (body.room_label !== undefined) updates.room_label = roomLabel;
     if (body.device_uid !== undefined) updates.device_uid = String(body.device_uid).trim();
     if (body.label !== undefined) updates.label = String(body.label).trim();
-    if (body.phone !== undefined) updates.phone_sms = String(body.phone).trim() || null;
+    if (body.phone !== undefined) updates.phone_sms = String(body.phone).trim();
 
     if (body.monthly_quota_kwh !== undefined) {
       const q = Number(body.monthly_quota_kwh);
