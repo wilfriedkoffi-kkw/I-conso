@@ -119,8 +119,8 @@ async function ensureStudentAccount(
   let user = await findUserByEmail(supabaseAdmin, keyKind, email);
   let invited = false;
 
+  const password = params.password?.trim();
   if (!user) {
-    const password = params.password?.trim();
     if (password && password.length > 0) {
       if (password.length < 6) {
         throw new Error('Le mot de passe initial doit contenir au moins 6 caractères.');
@@ -153,6 +153,20 @@ async function ensureStudentAccount(
       user = data.user;
       invited = true;
     }
+  } else if (password && password.length > 0) {
+    if (password.length < 6) {
+      throw new Error('Le mot de passe doit contenir au moins 6 caractères.');
+    }
+    const { data, error } = await supabaseAdmin.auth.admin.updateUserById(user.id, {
+      password,
+      email_confirm: true,
+    });
+    if (error || !data.user) {
+      throw new Error(
+        formatAdminErr('updateUserById', error?.message || 'Impossible de définir le mot de passe.', keyKind)
+      );
+    }
+    user = data.user;
   }
 
   const { data: existingProf } = await supabaseAdmin
