@@ -381,6 +381,8 @@ export async function POST(req: NextRequest) {
           severity: 'warning',
           title: `Quota bientôt épuisé (${nextBalance.toFixed(2)} kWh)`,
           message: "Pensez à éteindre les équipements inutiles. À 0 kWh, seul l'éclairage restera alimenté.",
+          cooldownKey: 'quota_low',
+          cooldownMs: 30 * 60 * 1000,
         });
       }
     }
