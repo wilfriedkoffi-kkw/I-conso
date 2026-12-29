@@ -3,6 +3,8 @@
 import React, { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import {
+  FAULT_CATEGORY_LABELS,
+  FAULT_STATUS_LABELS,
   formatKwh,
   formatRelativeTime,
   formatWatts,
@@ -12,11 +14,14 @@ import {
   type AlertItem,
   type CircuitCode,
   type DetectedEvent,
+  type FaultReport,
+  type FaultStatus,
   type Meter,
   type MeterCircuit,
   type Profile,
   type QuotaAdjustment,
   type QuotaRequest,
+  type ZoneType,
 } from '../../lib/iconsoClient';
 import { AuthGate } from './AuthGate';
 import {
@@ -33,7 +38,20 @@ import {
   XIcon,
 } from './Icons';
 
-type TabKey = 'campus' | 'quotas' | 'requests' | 'alerts';
+type TabKey = 'campus' | 'rooms' | 'quotas' | 'requests' | 'faults' | 'alerts';
+
+interface RoomEditDraft {
+  meter_id: string;
+  building: string;
+  room_label: string;
+  device_uid: string;
+  monthly_quota_kwh: string;
+  email: string;
+  password: string;
+  full_name: string;
+  phone: string;
+  original_email: string;
+}
 
 export function AdminDashboard() {
   const [authReady, setAuthReady] = useState(false);
@@ -47,11 +65,31 @@ export function AdminDashboard() {
   const [events, setEvents] = useState<DetectedEvent[]>([]);
   const [requests, setRequests] = useState<QuotaRequest[]>([]);
   const [adjustments, setAdjustments] = useState<QuotaAdjustment[]>([]);
+  const [faults, setFaults] = useState<FaultReport[]>([]);
+  const [faultLoadError, setFaultLoadError] = useState(false);
 
   const [zoneFilter, setZoneFilter] = useState<'all' | 'dorm_room' | 'study_room'>('all');
   const [buildingFilter, setBuildingFilter] = useState<string>('all');
   const [alertFilter, setAlertFilter] = useState<'open' | 'critical' | 'tech' | 'all'>('open');
+  const [faultFilter, setFaultFilter] = useState<'active' | FaultStatus | 'all'>('active');
   const [expandedId, setExpandedId] = useState<string | null>(null);
+
+  // Formulaire création de chambre & liaison email
+  const [newBuilding, setNewBuilding] = useState('Bât. D');
+  const [newRoomLabel, setNewRoomLabel] = useState('');
+  const [newZoneType, setNewZoneType] = useState<ZoneType>('dorm_room');
+  const [newDeviceUid, setNewDeviceUid] = useState('');
+  const [newQuota, setNewQuota] = useState('60');
+  const [newEmail, setNewEmail] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [newFullName, setNewFullName] = useState('');
+  const [newPhone, setNewPhone] = useState('');
+  const [newSimulated, setNewSimulated] = useState(false);
+  const [roomCreateBusy, setRoomCreateBusy] = useState(false);
+
+  // Édition chambre / changement d'email occupant
+  const [editDraft, setEditDraft] = useState<RoomEditDraft | null>(null);
+  const [roomEditBusy, setRoomEditBusy] = useState(false);
 
   // Formulaire ajustement quota
   const [scope, setScope] = useState<'campus' | 'building' | 'room'>('campus');
@@ -64,10 +102,12 @@ export function AdminDashboard() {
   const [quotaBusy, setQuotaBusy] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
 
-  // Formulaire demandes étudiantes
+  // Formulaire demandes étudiantes & pannes
   const [grantInputs, setGrantInputs] = useState<Record<string, string>>({});
   const [noteInputs, setNoteInputs] = useState<Record<string, string>>({});
+  const [faultNotes, setFaultNotes] = useState<Record<string, string>>({});
   const [reviewBusyId, setReviewBusyId] = useState<string | null>(null);
+  const [faultBusyId, setFaultBusyId] = useState<string | null>(null);
   const [relayBusyKey, setRelayBusyKey] = useState<string | null>(null);
 
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -77,7 +117,7 @@ export function AdminDashboard() {
     setFeedback({ type, text });
     window.setTimeout(() => {
       setFeedback((prev) => (prev?.text === text ? null : prev));
-    }, 5000);
+    }, 5500);
   }, []);
 
   const checkSession = useCallback(async () => {
@@ -120,13 +160,14 @@ export function AdminDashboard() {
     setProfile(prof);
     if (prof?.role !== 'tech_admin') return;
 
-    const [mRes, cRes, aRes, eRes, reqRes, adjRes] = await Promise.all([
+    const [mRes, cRes, aRes, eRes, reqRes, adjRes, faultRes] = await Promise.all([
       sb.from('meters').select('*').order('month_kwh', { ascending: false }),
       sb.from('meter_circuits').select('*').order('code', { ascending: true }),
       sb.from('alerts').select('*').order('created_at', { ascending: false }).limit(50),
       sb.from('detected_events').select('*').order('detected_at', { ascending: false }).limit(20),
       sb.from('quota_requests').select('*').order('created_at', { ascending: false }).limit(30),
       sb.from('quota_adjustments').select('*').order('created_at', { ascending: false }).limit(15),
+      sb.from('fault_reports').select('*').order('created_at', { ascending: false }).limit(50),
     ]);
 
     const mRows = (mRes.data as Meter[] | null) ?? [];
@@ -137,6 +178,8 @@ export function AdminDashboard() {
     const reqRows = (reqRes.data as QuotaRequest[] | null) ?? [];
     setRequests(reqRows);
     setAdjustments((adjRes.data as QuotaAdjustment[] | null) ?? []);
+    setFaultLoadError(Boolean(faultRes.error));
+    setFaults((faultRes.data as FaultReport[] | null) ?? []);
 
     const dorms = mRows.filter((m) => m.zone_type === 'dorm_room');
     const bList = Array.from(new Set(dorms.map((m) => m.building))).sort();
@@ -196,6 +239,20 @@ export function AdminDashboard() {
         if (!row?.id) return;
         setEvents((prev) => [row, ...prev].slice(0, 20));
       })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'fault_reports' }, (payload) => {
+        if (payload.eventType === 'DELETE') {
+          const oldId = (payload.old as { id?: string })?.id;
+          if (oldId) setFaults((prev) => prev.filter((f) => f.id !== oldId));
+          return;
+        }
+        const row = payload.new as FaultReport;
+        if (!row?.id) return;
+        setFaults((prev) => {
+          const exists = prev.some((f) => f.id === row.id);
+          const next = exists ? prev.map((f) => (f.id === row.id ? row : f)) : [row, ...prev];
+          return next.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+        });
+      })
       .subscribe();
 
     return () => {
@@ -219,6 +276,13 @@ export function AdminDashboard() {
     () => Array.from(new Set(dormMeters.map((m) => m.building))).sort(),
     [dormMeters]
   );
+  const sortedRooms = useMemo(
+    () =>
+      [...meters].sort(
+        (a, b) => a.building.localeCompare(b.building) || a.room_label.localeCompare(b.room_label)
+      ),
+    [meters]
+  );
 
   const totalPowerW = useMemo(
     () => meters.reduce((acc, m) => acc + Number(m.current_power_w || 0), 0),
@@ -236,13 +300,11 @@ export function AdminDashboard() {
     () => Math.max(1, ...meters.map((m) => Number(m.month_kwh || 0))),
     [meters]
   );
-  const pendingRequests = useMemo(
-    () => requests.filter((r) => r.status === 'pending'),
-    [requests]
-  );
-  const openAlerts = useMemo(
-    () => alerts.filter((a) => a.status === 'open'),
-    [alerts]
+  const pendingRequests = useMemo(() => requests.filter((r) => r.status === 'pending'), [requests]);
+  const openAlerts = useMemo(() => alerts.filter((a) => a.status === 'open'), [alerts]);
+  const openFaults = useMemo(
+    () => faults.filter((f) => f.status === 'ouvert' || f.status === 'en_cours'),
+    [faults]
   );
 
   const filteredMeters = useMemo(
@@ -266,11 +328,162 @@ export function AdminDashboard() {
     [alerts, alertFilter]
   );
 
+  const filteredFaults = useMemo(
+    () =>
+      faults.filter((f) => {
+        if (faultFilter === 'active') return f.status === 'ouvert' || f.status === 'en_cours';
+        if (faultFilter === 'all') return true;
+        return f.status === faultFilter;
+      }),
+    [faults, faultFilter]
+  );
+
   const targetCountPreview = useMemo(() => {
     if (scope === 'campus') return dormMeters.length;
     if (scope === 'building') return dormMeters.filter((m) => m.building === targetBuilding).length;
     return targetMeterId ? 1 : 0;
   }, [scope, dormMeters, targetBuilding, targetMeterId]);
+
+  function openEditRoom(m: Meter) {
+    setEditDraft({
+      meter_id: m.id,
+      building: m.building,
+      room_label: m.room_label,
+      device_uid: m.device_uid,
+      monthly_quota_kwh: String(m.monthly_quota_kwh),
+      email: m.assigned_email ?? '',
+      password: '',
+      full_name: '',
+      phone: m.phone_sms ?? '',
+      original_email: (m.assigned_email ?? '').toLowerCase(),
+    });
+  }
+
+  async function handleCreateRoom(e: FormEvent) {
+    e.preventDefault();
+    const sb = getSupabase();
+    if (!sb || !userId) return;
+    const { data: sess } = await sb.auth.getSession();
+    const token = sess.session?.access_token;
+    if (!token) {
+      showNotice('err', 'Session expirée, reconnecte-toi.');
+      return;
+    }
+
+    const quotaVal = Number(newQuota);
+    if (!Number.isFinite(quotaVal) || quotaVal <= 0) {
+      showNotice('err', 'Le quota mensuel doit être > 0 kWh.');
+      return;
+    }
+
+    setRoomCreateBusy(true);
+    try {
+      const res = await fetch('/api/admin/rooms', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          building: newBuilding.trim(),
+          room_label: newRoomLabel.trim(),
+          zone_type: newZoneType,
+          device_uid: newDeviceUid.trim() || undefined,
+          monthly_quota_kwh: quotaVal,
+          email: newEmail.trim().toLowerCase(),
+          password: newPassword.trim() || undefined,
+          full_name: newFullName.trim() || undefined,
+          phone: newPhone.trim() || undefined,
+          is_simulated: newSimulated,
+        }),
+      });
+      const data = (await res.json()) as { error?: string; invited?: boolean };
+      if (!res.ok) {
+        showNotice('err', data.error ?? 'Échec de création de la chambre.');
+        return;
+      }
+      setNewRoomLabel('');
+      setNewDeviceUid('');
+      setNewEmail('');
+      setNewPassword('');
+      setNewFullName('');
+      setNewPhone('');
+      showNotice(
+        'ok',
+        data.invited
+          ? 'Chambre créée — invitation envoyée par email à l’étudiant.'
+          : 'Chambre créée et liée au compte étudiant.'
+      );
+      void loadAll(userId);
+    } catch {
+      showNotice('err', 'Erreur réseau lors de la création de la chambre.');
+    } finally {
+      setRoomCreateBusy(false);
+    }
+  }
+
+  async function handleSaveRoom(e: FormEvent) {
+    e.preventDefault();
+    if (!editDraft || !userId) return;
+    const sb = getSupabase();
+    if (!sb) return;
+    const { data: sess } = await sb.auth.getSession();
+    const token = sess.session?.access_token;
+    if (!token) {
+      showNotice('err', 'Session expirée, reconnecte-toi.');
+      return;
+    }
+
+    const quotaVal = Number(editDraft.monthly_quota_kwh);
+    if (!Number.isFinite(quotaVal) || quotaVal <= 0) {
+      showNotice('err', 'Quota mensuel invalide.');
+      return;
+    }
+
+    const trimmedEmail = editDraft.email.trim().toLowerCase();
+    const payload: Record<string, unknown> = {
+      meter_id: editDraft.meter_id,
+      building: editDraft.building.trim(),
+      room_label: editDraft.room_label.trim(),
+      device_uid: editDraft.device_uid.trim(),
+      monthly_quota_kwh: quotaVal,
+      phone: editDraft.phone.trim(),
+    };
+    if (trimmedEmail && (trimmedEmail !== editDraft.original_email || editDraft.password.trim() !== '')) {
+      payload.email = trimmedEmail;
+      if (editDraft.password.trim() !== '') payload.password = editDraft.password.trim();
+      if (editDraft.full_name.trim() !== '') payload.full_name = editDraft.full_name.trim();
+    }
+
+    setRoomEditBusy(true);
+    try {
+      const res = await fetch('/api/admin/rooms', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as { error?: string; invited?: boolean };
+      if (!res.ok) {
+        showNotice('err', data.error ?? 'Échec de mise à jour.');
+        return;
+      }
+      setEditDraft(null);
+      showNotice(
+        'ok',
+        data.invited
+          ? 'Chambre mise à jour — invitation envoyée au nouvel email.'
+          : 'Chambre mise à jour avec succès.'
+      );
+      void loadAll(userId);
+    } catch {
+      showNotice('err', 'Erreur réseau lors de la mise à jour.');
+    } finally {
+      setRoomEditBusy(false);
+    }
+  }
 
   async function handleSetRelay(meterId: string, relayOn: boolean, circuitCode: CircuitCode | null) {
     const sb = getSupabase();
@@ -363,6 +576,38 @@ export function AdminDashboard() {
     void loadAll(userId);
   }
 
+  async function handleUpdateFault(faultId: string, nextStatus: FaultStatus) {
+    const sb = getSupabase();
+    if (!sb) return;
+    const noteText = (faultNotes[faultId] ?? '').trim();
+    setFaultBusyId(faultId);
+    const { error } = await sb.rpc('admin_update_fault', {
+      p_fault_id: faultId,
+      p_status: nextStatus,
+      p_admin_note: noteText || null,
+    });
+    setFaultBusyId(null);
+    if (error) {
+      showNotice('err', error.message);
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    setFaults((prev) =>
+      prev.map((f) =>
+        f.id === faultId
+          ? {
+              ...f,
+              status: nextStatus,
+              admin_note: noteText || f.admin_note,
+              updated_at: nowIso,
+              resolved_at: nextStatus === 'resolu' || nextStatus === 'rejete' ? nowIso : null,
+            }
+          : f
+      )
+    );
+    showNotice('ok', `Ticket mis à jour : ${FAULT_STATUS_LABELS[nextStatus]}.`);
+  }
+
   async function handleResolveAlert(alertId: string, nextStatus: 'acknowledged' | 'resolved') {
     const sb = getSupabase();
     if (!sb) return;
@@ -377,7 +622,11 @@ export function AdminDashboard() {
     setAlerts((prev) =>
       prev.map((a) =>
         a.id === alertId
-          ? { ...a, status: nextStatus, resolved_at: nextStatus === 'resolved' ? new Date().toISOString() : a.resolved_at }
+          ? {
+              ...a,
+              status: nextStatus,
+              resolved_at: nextStatus === 'resolved' ? new Date().toISOString() : a.resolved_at,
+            }
           : a
       )
     );
@@ -450,12 +699,18 @@ export function AdminDashboard() {
                 I-CONSO · Services techniques
               </h1>
               <p className="text-xs text-neutral-500 mt-1">
-                Supervision campus, quotas collectifs, salles d’étude et maintenance
+                Supervision campus, chambres, emails étudiants, quotas et pannes
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Link
+              href="/install"
+              className="border border-neutral-200 rounded-xl px-3 py-1.5 text-xs font-medium hover:bg-neutral-50"
+            >
+              QR / Install
+            </Link>
             <Link
               href="/app"
               className="border border-neutral-200 rounded-xl px-3 py-1.5 text-xs font-medium hover:bg-neutral-50"
@@ -521,9 +776,9 @@ export function AdminDashboard() {
           <div className="border border-neutral-200 rounded-2xl p-4">
             <p className="text-xs text-neutral-500">À traiter</p>
             <p className="text-2xl font-bold tabular-nums mt-1">
-              {pendingRequests.length} · {openAlerts.length}
+              {pendingRequests.length} · {openFaults.length} · {openAlerts.length}
             </p>
-            <p className="text-[11px] text-neutral-400 mt-1">Demandes · Alertes ouvertes</p>
+            <p className="text-[11px] text-neutral-400 mt-1">Demandes · Pannes · Alertes</p>
           </div>
         </section>
 
@@ -532,9 +787,11 @@ export function AdminDashboard() {
           {(
             [
               ['campus', `Classement & Zones (${meters.length})`],
+              ['rooms', `Chambres & Emails (${meters.length})`],
               ['quotas', 'Quotas campus'],
               ['requests', `Demandes (${pendingRequests.length})`],
-              ['alerts', `Alertes & Pannes (${openAlerts.length})`],
+              ['faults', `Pannes (${openFaults.length})`],
+              ['alerts', `Alertes (${openAlerts.length})`],
             ] as [TabKey, string][]
           ).map(([k, label]) => (
             <button
@@ -789,19 +1046,31 @@ export function AdminDashboard() {
                                         ))
                                       )}
                                     </div>
-                                    {m.zone_type === 'dorm_room' && (
+                                    <div className="flex flex-wrap gap-3 pt-1">
                                       <button
                                         type="button"
                                         onClick={() => {
-                                          setScope('room');
-                                          setTargetMeterId(m.id);
-                                          setTab('quotas');
+                                          openEditRoom(m);
+                                          setTab('rooms');
                                         }}
                                         className="text-xs underline text-neutral-700 hover:text-black cursor-pointer"
                                       >
-                                        Ajuster le quota de cette chambre →
+                                        Email / QR Code →
                                       </button>
-                                    )}
+                                      {m.zone_type === 'dorm_room' && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setScope('room');
+                                            setTargetMeterId(m.id);
+                                            setTab('quotas');
+                                          }}
+                                          className="text-xs underline text-neutral-700 hover:text-black cursor-pointer"
+                                        >
+                                          Ajuster le quota →
+                                        </button>
+                                      )}
+                                    </div>
                                   </div>
                                 </div>
                               </td>
@@ -817,7 +1086,370 @@ export function AdminDashboard() {
           </section>
         )}
 
-        {/* Onglet 2 : Gestion des quotas (chambre, bâtiment ou tout le campus) */}
+        {/* Onglet 2 : Enregistrement des chambres, liaison email étudiant & QR code */}
+        {tab === 'rooms' && (
+          <section className="grid lg:grid-cols-3 gap-6">
+            <div className="border border-neutral-200 rounded-2xl p-5 space-y-4">
+              <div>
+                <h2 className="text-sm font-semibold">Enregistrer une chambre</h2>
+                <p className="text-xs text-neutral-500 mt-0.5">
+                  Crée le compteur et rattache automatiquement le compte email étudiant (avec mot de passe
+                  initial ou invitation par email).
+                </p>
+              </div>
+
+              <form onSubmit={handleCreateRoom} className="space-y-3 text-xs">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div className="space-y-1">
+                    <label htmlFor="rm-bld" className="font-medium text-neutral-600">
+                      Bâtiment
+                    </label>
+                    <input
+                      id="rm-bld"
+                      required
+                      value={newBuilding}
+                      onChange={(e) => setNewBuilding(e.target.value)}
+                      placeholder="Bât. D"
+                      className="w-full border border-neutral-300 rounded-xl px-3 py-2"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="rm-num" className="font-medium text-neutral-600">
+                      Chambre
+                    </label>
+                    <input
+                      id="rm-num"
+                      required
+                      value={newRoomLabel}
+                      onChange={(e) => setNewRoomLabel(e.target.value)}
+                      placeholder="17R0"
+                      className="w-full border border-neutral-300 rounded-xl px-3 py-2"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div className="space-y-1">
+                    <label htmlFor="rm-zone" className="font-medium text-neutral-600">
+                      Type de zone
+                    </label>
+                    <select
+                      id="rm-zone"
+                      value={newZoneType}
+                      onChange={(e) => setNewZoneType(e.target.value as ZoneType)}
+                      className="w-full border border-neutral-300 rounded-xl px-2.5 py-2 bg-white"
+                    >
+                      <option value="dorm_room">Chambre étudiante</option>
+                      <option value="study_room">Salle d’étude</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="rm-quota" className="font-medium text-neutral-600">
+                      Quota mensuel (kWh)
+                    </label>
+                    <input
+                      id="rm-quota"
+                      type="number"
+                      min="1"
+                      step="1"
+                      required
+                      value={newQuota}
+                      onChange={(e) => setNewQuota(e.target.value)}
+                      className="w-full border border-neutral-300 rounded-xl px-3 py-2 tabular-nums"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="rm-uid" className="font-medium text-neutral-600">
+                    ID ESP32 / Compteur (optionnel)
+                  </label>
+                  <input
+                    id="rm-uid"
+                    value={newDeviceUid}
+                    onChange={(e) => setNewDeviceUid(e.target.value)}
+                    placeholder="Auto-généré si vide"
+                    className="w-full border border-neutral-300 rounded-xl px-3 py-2"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="rm-email" className="font-medium text-neutral-600">
+                    Email étudiant lié
+                  </label>
+                  <input
+                    id="rm-email"
+                    type="email"
+                    required
+                    value={newEmail}
+                    onChange={(e) => setNewEmail(e.target.value)}
+                    placeholder="etudiant@2ie-edu.org"
+                    className="w-full border border-neutral-300 rounded-xl px-3 py-2"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="rm-pwd" className="font-medium text-neutral-600">
+                    Mot de passe initial (optionnel)
+                  </label>
+                  <input
+                    id="rm-pwd"
+                    type="password"
+                    minLength={6}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="Si vide : invitation par email"
+                    className="w-full border border-neutral-300 rounded-xl px-3 py-2"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div className="space-y-1">
+                    <label htmlFor="rm-name" className="font-medium text-neutral-600">
+                      Nom complet
+                    </label>
+                    <input
+                      id="rm-name"
+                      value={newFullName}
+                      onChange={(e) => setNewFullName(e.target.value)}
+                      placeholder="Optionnel"
+                      className="w-full border border-neutral-300 rounded-xl px-3 py-2"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="rm-phone" className="font-medium text-neutral-600">
+                      Téléphone
+                    </label>
+                    <input
+                      id="rm-phone"
+                      value={newPhone}
+                      onChange={(e) => setNewPhone(e.target.value)}
+                      placeholder="+226..."
+                      className="w-full border border-neutral-300 rounded-xl px-3 py-2"
+                    />
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2 text-neutral-700 cursor-pointer pt-0.5">
+                  <input
+                    type="checkbox"
+                    checked={newSimulated}
+                    onChange={(e) => setNewSimulated(e.target.checked)}
+                  />
+                  Compteur simulé (hors ESP32 réel)
+                </label>
+
+                <button
+                  type="submit"
+                  disabled={roomCreateBusy}
+                  className="w-full bg-black text-white rounded-xl py-2.5 font-semibold hover:bg-neutral-800 disabled:opacity-50 cursor-pointer"
+                >
+                  {roomCreateBusy ? 'Création...' : 'Créer et lier la chambre'}
+                </button>
+              </form>
+            </div>
+
+            <div className="lg:col-span-2 border border-neutral-200 rounded-2xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-neutral-200 bg-neutral-50 flex items-center justify-between">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-neutral-600">
+                  Chambres enregistrées ({sortedRooms.length})
+                </h2>
+                <Link
+                  href="/install"
+                  target="_blank"
+                  className="text-xs underline text-neutral-700 hover:text-black"
+                >
+                  QR global campus →
+                </Link>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-neutral-200 text-neutral-500">
+                      <th className="py-2.5 px-4 font-medium">Chambre</th>
+                      <th className="py-2.5 px-3 font-medium">Email lié</th>
+                      <th className="py-2.5 px-3 font-medium">Quota / Solde</th>
+                      <th className="py-2.5 px-4 font-medium text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-neutral-100">
+                    {sortedRooms.map((m) => {
+                      const isEditing = editDraft?.meter_id === m.id;
+                      const roomSlug = `${m.building}-${m.room_label}`;
+                      return (
+                        <React.Fragment key={m.id}>
+                          <tr className="hover:bg-neutral-50/70">
+                            <td className="py-3 px-4">
+                              <p className="font-semibold text-black">
+                                {m.building} · {m.room_label}
+                              </p>
+                              <p className="text-[11px] text-neutral-400">
+                                {m.device_uid} · {m.zone_type === 'study_room' ? 'Étude' : 'Chambre'}
+                              </p>
+                            </td>
+                            <td className="py-3 px-3">
+                              {m.assigned_email ? (
+                                <span className="text-neutral-800 break-all">{m.assigned_email}</span>
+                              ) : (
+                                <span className="text-neutral-400">Non renseigné</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-3 tabular-nums">
+                              {formatKwh(m.monthly_quota_kwh, 0)} / {formatKwh(m.balance_kwh, 1)}
+                            </td>
+                            <td className="py-3 px-4 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => (isEditing ? setEditDraft(null) : openEditRoom(m))}
+                                  className="border border-neutral-300 rounded-lg px-2.5 py-1 text-[11px] font-medium hover:bg-neutral-50 cursor-pointer"
+                                >
+                                  {isEditing ? 'Fermer' : 'Modifier / Email'}
+                                </button>
+                                <Link
+                                  href={`/install?chambre=${encodeURIComponent(roomSlug)}`}
+                                  target="_blank"
+                                  className="border border-neutral-900 rounded-lg px-2.5 py-1 text-[11px] font-medium hover:bg-neutral-100"
+                                >
+                                  QR
+                                </Link>
+                              </div>
+                            </td>
+                          </tr>
+
+                          {isEditing && editDraft && (
+                            <tr className="bg-neutral-50">
+                              <td colSpan={4} className="p-4">
+                                <form onSubmit={handleSaveRoom} className="space-y-3 text-xs">
+                                  <div className="grid sm:grid-cols-4 gap-2.5">
+                                    <div className="space-y-1">
+                                      <label className="font-medium text-neutral-600">Bâtiment</label>
+                                      <input
+                                        required
+                                        value={editDraft.building}
+                                        onChange={(e) =>
+                                          setEditDraft({ ...editDraft, building: e.target.value })
+                                        }
+                                        className="w-full border border-neutral-300 bg-white rounded-lg px-2.5 py-1.5"
+                                      />
+                                    </div>
+                                    <div className="space-y-1">
+                                      <label className="font-medium text-neutral-600">Chambre</label>
+                                      <input
+                                        required
+                                        value={editDraft.room_label}
+                                        onChange={(e) =>
+                                          setEditDraft({ ...editDraft, room_label: e.target.value })
+                                        }
+                                        className="w-full border border-neutral-300 bg-white rounded-lg px-2.5 py-1.5"
+                                      />
+                                    </div>
+                                    <div className="space-y-1">
+                                      <label className="font-medium text-neutral-600">ID ESP32</label>
+                                      <input
+                                        required
+                                        value={editDraft.device_uid}
+                                        onChange={(e) =>
+                                          setEditDraft({ ...editDraft, device_uid: e.target.value })
+                                        }
+                                        className="w-full border border-neutral-300 bg-white rounded-lg px-2.5 py-1.5"
+                                      />
+                                    </div>
+                                    <div className="space-y-1">
+                                      <label className="font-medium text-neutral-600">Quota (kWh)</label>
+                                      <input
+                                        type="number"
+                                        min="1"
+                                        step="1"
+                                        required
+                                        value={editDraft.monthly_quota_kwh}
+                                        onChange={(e) =>
+                                          setEditDraft({ ...editDraft, monthly_quota_kwh: e.target.value })
+                                        }
+                                        className="w-full border border-neutral-300 bg-white rounded-lg px-2.5 py-1.5 tabular-nums"
+                                      />
+                                    </div>
+                                  </div>
+
+                                  <div className="grid sm:grid-cols-3 gap-2.5">
+                                    <div className="space-y-1">
+                                      <label className="font-medium text-neutral-600">
+                                        Email étudiant (remplacer pour réassigner)
+                                      </label>
+                                      <input
+                                        type="email"
+                                        value={editDraft.email}
+                                        onChange={(e) =>
+                                          setEditDraft({ ...editDraft, email: e.target.value })
+                                        }
+                                        placeholder="nouvel.etudiant@2ie-edu.org"
+                                        className="w-full border border-neutral-300 bg-white rounded-lg px-2.5 py-1.5"
+                                      />
+                                    </div>
+                                    <div className="space-y-1">
+                                      <label className="font-medium text-neutral-600">
+                                        Nouveau mot de passe (optionnel)
+                                      </label>
+                                      <input
+                                        type="password"
+                                        minLength={6}
+                                        value={editDraft.password}
+                                        onChange={(e) =>
+                                          setEditDraft({ ...editDraft, password: e.target.value })
+                                        }
+                                        placeholder="Si nouveau compte"
+                                        className="w-full border border-neutral-300 bg-white rounded-lg px-2.5 py-1.5"
+                                      />
+                                    </div>
+                                    <div className="space-y-1">
+                                      <label className="font-medium text-neutral-600">Téléphone</label>
+                                      <input
+                                        value={editDraft.phone}
+                                        onChange={(e) =>
+                                          setEditDraft({ ...editDraft, phone: e.target.value })
+                                        }
+                                        placeholder="+226..."
+                                        className="w-full border border-neutral-300 bg-white rounded-lg px-2.5 py-1.5"
+                                      />
+                                    </div>
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                    <p className="text-[11px] text-neutral-500">
+                                      Changer l’email révoque aussitôt l’accès de l’ancien occupant grâce à RLS.
+                                    </p>
+                                    <div className="flex items-center gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditDraft(null)}
+                                        className="border border-neutral-300 bg-white rounded-lg px-3 py-1.5 font-medium cursor-pointer"
+                                      >
+                                        Annuler
+                                      </button>
+                                      <button
+                                        type="submit"
+                                        disabled={roomEditBusy}
+                                        className="bg-black text-white rounded-lg px-3.5 py-1.5 font-medium hover:bg-neutral-800 disabled:opacity-50 cursor-pointer"
+                                      >
+                                        {roomEditBusy ? 'Enregistrement...' : 'Enregistrer'}
+                                      </button>
+                                    </div>
+                                  </div>
+                                </form>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {/* Onglet 3 : Gestion des quotas */}
         {tab === 'quotas' && (
           <section className="grid lg:grid-cols-2 gap-6">
             <div className="border border-neutral-200 rounded-2xl p-5 space-y-4">
@@ -1052,12 +1684,10 @@ export function AdminDashboard() {
           </section>
         )}
 
-        {/* Onglet 3 : Demandes de dérogation (plaidoyers) */}
+        {/* Onglet 4 : Demandes de dérogation */}
         {tab === 'requests' && (
           <section className="space-y-4">
-            <h2 className="text-sm font-semibold">
-              Demandes en attente ({pendingRequests.length})
-            </h2>
+            <h2 className="text-sm font-semibold">Demandes en attente ({pendingRequests.length})</h2>
             {pendingRequests.length === 0 ? (
               <div className="border border-neutral-200 rounded-2xl p-6 text-xs text-neutral-500">
                 Aucune demande étudiante en attente.
@@ -1153,7 +1783,10 @@ export function AdminDashboard() {
                             <span className="font-medium">
                               {m ? `${m.building} · ${m.room_label}` : 'Chambre'}
                             </span>{' '}
-                            — {r.status === 'approved' ? `Approuvée (+${formatKwh(r.granted_kwh ?? 0, 1)})` : 'Refusée'}
+                            —{' '}
+                            {r.status === 'approved'
+                              ? `Approuvée (+${formatKwh(r.granted_kwh ?? 0, 1)})`
+                              : 'Refusée'}
                             {r.admin_note ? ` · ${r.admin_note}` : ''}
                           </div>
                           <span className="text-[11px] text-neutral-400 shrink-0">
@@ -1168,7 +1801,173 @@ export function AdminDashboard() {
           </section>
         )}
 
-        {/* Onglet 4 : Journal des alertes & pannes + NILM */}
+        {/* Onglet 5 : Traitement des pannes signalées par les étudiants */}
+        {tab === 'faults' && (
+          <section className="space-y-4">
+            {faultLoadError ? (
+              <div className="border border-amber-200 bg-amber-50 text-amber-900 rounded-2xl p-5 text-xs space-y-1">
+                <p className="font-semibold">Table <code>fault_reports</code> introuvable</p>
+                <p>Exécute le script SQL de migration dans Supabase → SQL Editor puis recharge cette page.</p>
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-wrap gap-2">
+                  {(
+                    [
+                      ['active', `Actives (${openFaults.length})`],
+                      ['ouvert', 'Ouverts'],
+                      ['en_cours', 'En cours'],
+                      ['resolu', 'Résolus'],
+                      ['rejete', 'Rejetés'],
+                      ['all', 'Tous'],
+                    ] as const
+                  ).map(([k, label]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      onClick={() => setFaultFilter(k)}
+                      className={`px-3 py-1 rounded-lg text-xs border cursor-pointer ${
+                        faultFilter === k
+                          ? 'border-black bg-neutral-100 font-semibold'
+                          : 'border-neutral-200 text-neutral-600'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {filteredFaults.length === 0 ? (
+                  <div className="border border-neutral-200 rounded-2xl p-6 text-xs text-neutral-500">
+                    Aucun signalement de panne dans ce filtre.
+                  </div>
+                ) : (
+                  <div className="grid md:grid-cols-2 gap-4">
+                    {filteredFaults.map((f) => {
+                      const m = meterById.get(f.meter_id);
+                      const noteVal = faultNotes[f.id] ?? f.admin_note ?? '';
+                      return (
+                        <div
+                          key={f.id}
+                          className={`border rounded-2xl p-4 space-y-3 text-xs ${
+                            f.priority === 'urgente' && (f.status === 'ouvert' || f.status === 'en_cours')
+                              ? 'border-red-200 bg-red-50/40'
+                              : f.status === 'ouvert'
+                                ? 'border-amber-200 bg-amber-50/30'
+                                : 'border-neutral-200 bg-white'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="space-y-0.5">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <p className="font-semibold text-sm text-black">
+                                  {m ? `${m.building} · ${m.room_label}` : 'Chambre'}
+                                </p>
+                                <span className="text-neutral-500">
+                                  · {FAULT_CATEGORY_LABELS[f.category] ?? f.category}
+                                </span>
+                                {f.priority === 'urgente' && (
+                                  <span className="px-1.5 py-0.5 rounded-full bg-red-100 text-red-700 text-[10px] font-medium">
+                                    Urgente
+                                  </span>
+                                )}
+                              </div>
+                              {m?.assigned_email && (
+                                <p className="text-[11px] text-neutral-500">{m.assigned_email}</p>
+                              )}
+                            </div>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-medium border shrink-0 ${
+                                f.status === 'resolu'
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  : f.status === 'en_cours'
+                                    ? 'bg-black text-white border-black'
+                                    : f.status === 'rejete'
+                                      ? 'bg-neutral-100 text-neutral-600 border-neutral-200'
+                                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                              }`}
+                            >
+                              {FAULT_STATUS_LABELS[f.status] ?? f.status}
+                            </span>
+                          </div>
+
+                          <p className="bg-white border border-neutral-200 rounded-xl p-3 text-neutral-800">
+                            {f.description}
+                          </p>
+
+                          <div className="space-y-1">
+                            <label className="text-[11px] text-neutral-500">
+                              Note d’intervention (visible par l’étudiant)
+                            </label>
+                            <input
+                              type="text"
+                              value={noteVal}
+                              onChange={(e) =>
+                                setFaultNotes((prev) => ({ ...prev, [f.id]: e.target.value }))
+                              }
+                              placeholder="Ex. Technicien prévu demain à 10h..."
+                              className="w-full border border-neutral-300 bg-white rounded-lg px-2.5 py-1.5"
+                            />
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap gap-1.5">
+                              {f.status === 'ouvert' && (
+                                <button
+                                  type="button"
+                                  disabled={faultBusyId === f.id}
+                                  onClick={() => void handleUpdateFault(f.id, 'en_cours')}
+                                  className="border border-neutral-900 bg-white text-black rounded-lg px-2.5 py-1 font-medium hover:bg-neutral-100 cursor-pointer disabled:opacity-50"
+                                >
+                                  Prendre en charge
+                                </button>
+                              )}
+                              {f.status !== 'resolu' && (
+                                <button
+                                  type="button"
+                                  disabled={faultBusyId === f.id}
+                                  onClick={() => void handleUpdateFault(f.id, 'resolu')}
+                                  className="bg-black text-white rounded-lg px-2.5 py-1 font-medium hover:bg-neutral-800 cursor-pointer disabled:opacity-50"
+                                >
+                                  Marquer résolu
+                                </button>
+                              )}
+                              {f.status !== 'rejete' && f.status !== 'resolu' && (
+                                <button
+                                  type="button"
+                                  disabled={faultBusyId === f.id}
+                                  onClick={() => void handleUpdateFault(f.id, 'rejete')}
+                                  className="border border-neutral-300 bg-white rounded-lg px-2.5 py-1 font-medium hover:bg-neutral-50 cursor-pointer disabled:opacity-50"
+                                >
+                                  Rejeter
+                                </button>
+                              )}
+                              {(f.status === 'resolu' || f.status === 'rejete') && (
+                                <button
+                                  type="button"
+                                  disabled={faultBusyId === f.id}
+                                  onClick={() => void handleUpdateFault(f.id, 'ouvert')}
+                                  className="border border-neutral-300 bg-white rounded-lg px-2.5 py-1 font-medium hover:bg-neutral-50 cursor-pointer disabled:opacity-50"
+                                >
+                                  Réouvrir
+                                </button>
+                              )}
+                            </div>
+                            <span className="text-[11px] text-neutral-400">
+                              {formatRelativeTime(f.created_at, nowMs)}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+        )}
+
+        {/* Onglet 6 : Journal des alertes techniques + NILM */}
         {tab === 'alerts' && (
           <section className="grid lg:grid-cols-3 gap-6">
             <div className="lg:col-span-2 space-y-3">
@@ -1246,7 +2045,8 @@ export function AdminDashboard() {
                           </div>
                         )}
                         <p className="text-[11px] text-neutral-500">
-                          {m ? `${m.building} · ${m.room_label}` : 'Zone'} · {a.status} · audience {a.audience}
+                          {m ? `${m.building} · ${m.room_label}` : 'Zone'} · {a.status} · audience{' '}
+                          {a.audience}
                         </p>
                       </div>
                     );

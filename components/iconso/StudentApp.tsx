@@ -1,8 +1,9 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import Link from 'next/link';
 import {
+  FAULT_CATEGORY_LABELS,
+  FAULT_STATUS_LABELS,
   formatKwh,
   formatRelativeTime,
   formatWatts,
@@ -12,6 +13,9 @@ import {
   type AlertItem,
   type CircuitCode,
   type DetectedEvent,
+  type FaultCategory,
+  type FaultPriority,
+  type FaultReport,
   type HourlyProfile,
   type Meter,
   type MeterCircuit,
@@ -29,12 +33,11 @@ import {
   LogOutIcon,
   PlugIcon,
   RefreshIcon,
-  ShieldIcon,
 } from './Icons';
 
 function urlBase64ToUint8Array(base64String: string) {
-  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
-  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
   const rawData = window.atob(base64);
   return Uint8Array.from([...rawData].map((c) => c.charCodeAt(0)));
 }
@@ -46,10 +49,13 @@ export function StudentApp() {
 
   const [dormMeters, setDormMeters] = useState<Meter[]>([]);
   const [selectedMeterId, setSelectedMeterId] = useState<string | null>(null);
+  const [campusAvgRpc, setCampusAvgRpc] = useState<number | null>(null);
   const [circuits, setCircuits] = useState<MeterCircuit[]>([]);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [events, setEvents] = useState<DetectedEvent[]>([]);
   const [requests, setRequests] = useState<QuotaRequest[]>([]);
+  const [faultReports, setFaultReports] = useState<FaultReport[]>([]);
+  const [faultLoadError, setFaultLoadError] = useState(false);
   const [hourly, setHourly] = useState<HourlyProfile[]>([]);
 
   const [loadingData, setLoadingData] = useState(false);
@@ -60,6 +66,11 @@ export function StudentApp() {
   const [reqKwh, setReqKwh] = useState('15');
   const [reqReason, setReqReason] = useState('');
   const [reqBusy, setReqBusy] = useState(false);
+
+  const [faultCategory, setFaultCategory] = useState<FaultCategory>('eclairage');
+  const [faultPriority, setFaultPriority] = useState<FaultPriority>('normale');
+  const [faultDescription, setFaultDescription] = useState('');
+  const [faultBusy, setFaultBusy] = useState(false);
 
   const [notifPerm, setNotifPerm] = useState<string>('default');
   const [nowMs, setNowMs] = useState(0);
@@ -72,10 +83,11 @@ export function StudentApp() {
   );
 
   const campusAvgMonth = useMemo(() => {
-    const active = dormMeters.filter((m) => m.month_kwh > 0);
+    if (campusAvgRpc !== null && campusAvgRpc > 0) return campusAvgRpc;
+    const active = dormMeters.filter((m) => Number(m.month_kwh) > 0);
     if (active.length < 2) return null;
     return active.reduce((acc, m) => acc + Number(m.month_kwh), 0) / active.length;
-  }, [dormMeters]);
+  }, [campusAvgRpc, dormMeters]);
 
   const hourlyBars = useMemo(() => {
     const buckets = Array.from({ length: 24 }, (_, hour) => ({
@@ -113,12 +125,12 @@ export function StudentApp() {
     if (swRegRef.current) {
       void swRegRef.current.showNotification(item.title, {
         body: item.message,
-        icon: '/iconso-icon.svg',
-        badge: '/iconso-icon.svg',
+        icon: '/icon-192.png?v=2',
+        badge: '/icon-192.png?v=2',
         tag: item.id,
       });
     } else {
-      new Notification(item.title, { body: item.message, icon: '/iconso-icon.svg' });
+      new Notification(item.title, { body: item.message, icon: '/icon-192.png?v=2' });
     }
   }, []);
 
@@ -168,7 +180,7 @@ export function StudentApp() {
     const sb = getSupabase();
     if (!sb) return;
     setLoadingData(true);
-    const [{ data: profData }, { data: meterData }] = await Promise.all([
+    const [{ data: profData }, { data: meterData }, avgRes] = await Promise.all([
       sb.from('profiles').select('id, role, full_name, building, room_label, phone').eq('id', uid).maybeSingle(),
       sb
         .from('meters')
@@ -176,10 +188,16 @@ export function StudentApp() {
         .eq('zone_type', 'dorm_room')
         .order('is_simulated', { ascending: true })
         .order('device_uid', { ascending: true }),
+      sb.rpc('get_campus_average_kwh'),
     ]);
 
     const prof = (profData as Profile | null) ?? null;
     setProfile(prof);
+
+    if (!avgRes.error && avgRes.data !== null && avgRes.data !== undefined) {
+      const n = Number(avgRes.data);
+      setCampusAvgRpc(Number.isFinite(n) ? n : null);
+    }
 
     const rows = (meterData as Meter[] | null) ?? [];
     setDormMeters(rows);
@@ -189,6 +207,8 @@ export function StudentApp() {
         const owned = rows.find((r) => r.owner_id === uid);
         return owned ? owned.id : rows[0].id;
       });
+    } else {
+      setSelectedMeterId(null);
     }
     setLoadingData(false);
   }, []);
@@ -196,7 +216,7 @@ export function StudentApp() {
   const loadMeterDetails = useCallback(async (meterId: string) => {
     const sb = getSupabase();
     if (!sb) return;
-    const [cirRes, alertRes, evRes, reqRes, hrRes] = await Promise.all([
+    const [cirRes, alertRes, evRes, reqRes, faultRes, hrRes] = await Promise.all([
       sb.from('meter_circuits').select('*').eq('meter_id', meterId).order('code', { ascending: true }),
       sb
         .from('alerts')
@@ -218,6 +238,12 @@ export function StudentApp() {
         .order('created_at', { ascending: false })
         .limit(5),
       sb
+        .from('fault_reports')
+        .select('*')
+        .eq('meter_id', meterId)
+        .order('created_at', { ascending: false })
+        .limit(15),
+      sb
         .from('room_hourly_profiles')
         .select('meter_id, day_of_week, hour_of_day, avg_power_w, presence_prob, samples')
         .eq('meter_id', meterId),
@@ -229,6 +255,8 @@ export function StudentApp() {
     setAlerts(nextAlerts);
     setEvents((evRes.data as DetectedEvent[] | null) ?? []);
     setRequests((reqRes.data as QuotaRequest[] | null) ?? []);
+    setFaultLoadError(Boolean(faultRes.error));
+    setFaultReports((faultRes.data as FaultReport[] | null) ?? []);
     setHourly((hrRes.data as HourlyProfile[] | null) ?? []);
   }, []);
 
@@ -306,6 +334,23 @@ export function StudentApp() {
             .then(({ data }) => setRequests((data as QuotaRequest[] | null) ?? []));
         }
       )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'fault_reports', filter: `meter_id=eq.${selectedMeterId}` },
+        (payload) => {
+          if (payload.eventType === 'DELETE') {
+            const oldId = (payload.old as { id?: string })?.id;
+            if (oldId) setFaultReports((prev) => prev.filter((f) => f.id !== oldId));
+            return;
+          }
+          const row = payload.new as FaultReport;
+          if (!row?.id) return;
+          setFaultReports((prev) => {
+            const exists = prev.some((f) => f.id === row.id);
+            return exists ? prev.map((f) => (f.id === row.id ? row : f)) : [row, ...prev].slice(0, 15);
+          });
+        }
+      )
       .subscribe();
 
     return () => {
@@ -327,14 +372,16 @@ export function StudentApp() {
       if (vapidKey && swRegRef.current && sess.session?.access_token) {
         try {
           const existing = await swRegRef.current.pushManager.getSubscription();
-          const sub = existing ?? await swRegRef.current.pushManager.subscribe({
-            userVisibleOnly: true,
-            applicationServerKey: urlBase64ToUint8Array(vapidKey),
-          });
-          await fetch("/api/push/subscribe", {
-            method: "POST",
+          const sub =
+            existing ??
+            (await swRegRef.current.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: urlBase64ToUint8Array(vapidKey),
+            }));
+          await fetch('/api/push/subscribe', {
+            method: 'POST',
             headers: {
-              "Content-Type": "application/json",
+              'Content-Type': 'application/json',
               Authorization: `Bearer ${sess.session.access_token}`,
             },
             body: JSON.stringify({ subscription: sub.toJSON(), meterId: selectedMeter?.id ?? null }),
@@ -430,13 +477,44 @@ export function StudentApp() {
     void loadMeterDetails(selectedMeter.id);
   }
 
+  async function submitFaultReport(e: FormEvent) {
+    e.preventDefault();
+    if (!selectedMeter) return;
+    const sb = getSupabase();
+    if (!sb) return;
+    const trimmed = faultDescription.trim();
+    if (trimmed.length < 5) {
+      showNotice('err', 'Décris la panne en au moins 5 caractères.');
+      return;
+    }
+    setFaultBusy(true);
+    const { error } = await sb.rpc('student_report_fault', {
+      p_meter_id: selectedMeter.id,
+      p_category: faultCategory,
+      p_description: trimmed,
+      p_priority: faultPriority,
+    });
+    setFaultBusy(false);
+    if (error) {
+      showNotice('err', error.message);
+      return;
+    }
+    setFaultDescription('');
+    setFaultPriority('normale');
+    showNotice('ok', 'Panne signalée au service technique.');
+    void loadMeterDetails(selectedMeter.id);
+  }
+
   async function signOut() {
     const sb = getSupabase();
     if (!sb) return;
     await sb.auth.signOut();
     setUserId(null);
+    setProfile(null);
     setDormMeters([]);
     setSelectedMeterId(null);
+    setFaultReports([]);
+    setCampusAvgRpc(null);
   }
 
   if (!authReady) {
@@ -458,11 +536,16 @@ export function StudentApp() {
   }
 
   const online = selectedMeter ? isMeterOnline(selectedMeter.last_seen_at, nowMs) : false;
-  const quotaPct = selectedMeter && selectedMeter.monthly_quota_kwh > 0
-    ? Math.max(0, Math.min(100, (Number(selectedMeter.balance_kwh) / Number(selectedMeter.monthly_quota_kwh)) * 100))
-    : 0;
+  const quotaPct =
+    selectedMeter && Number(selectedMeter.monthly_quota_kwh) > 0
+      ? Math.max(
+          0,
+          Math.min(100, (Number(selectedMeter.balance_kwh) / Number(selectedMeter.monthly_quota_kwh)) * 100)
+        )
+      : 0;
   const isLow = selectedMeter
-    ? !selectedMeter.quota_exhausted && Number(selectedMeter.balance_kwh) <= Number(selectedMeter.low_quota_warn_kwh)
+    ? !selectedMeter.quota_exhausted &&
+      Number(selectedMeter.balance_kwh) <= Number(selectedMeter.low_quota_warn_kwh)
     : false;
   const openAlerts = alerts.filter((a) => a.status === 'open');
   const pendingRequest = requests.find((r) => r.status === 'pending') ?? null;
@@ -491,9 +574,6 @@ export function StudentApp() {
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {profile?.role === 'tech_admin' && (
-              null
-            )}
             <button
               type="button"
               onClick={() => void enableNotifications()}
@@ -564,7 +644,7 @@ export function StudentApp() {
           <div className="border border-neutral-200 rounded-2xl p-8 text-center space-y-1">
             <p className="text-sm font-semibold">Aucune chambre rattachée</p>
             <p className="text-xs text-neutral-500">
-              Demandez au service technique d’associer votre compte à votre compteur.
+              Demandez au service technique d’associer votre email à votre chambre.
             </p>
           </div>
         ) : (
@@ -649,17 +729,20 @@ export function StudentApp() {
                   <span className="text-neutral-500">Moyenne chambres campus</span>
                   <span className="font-medium tabular-nums">
                     {formatKwh(campusAvgMonth, 1)}{' '}
-                    {selectedMeter.month_kwh > 0 && (
+                    {Number(selectedMeter.month_kwh) > 0 && (
                       <span
                         className={
-                          selectedMeter.month_kwh <= campusAvgMonth
+                          Number(selectedMeter.month_kwh) <= campusAvgMonth
                             ? 'text-emerald-700'
                             : 'text-amber-700'
                         }
                       >
                         (
-                        {selectedMeter.month_kwh <= campusAvgMonth ? '' : '+'}
-                        {Math.round(((selectedMeter.month_kwh - campusAvgMonth) / campusAvgMonth) * 100)}%)
+                        {Number(selectedMeter.month_kwh) <= campusAvgMonth ? '' : '+'}
+                        {Math.round(
+                          ((Number(selectedMeter.month_kwh) - campusAvgMonth) / campusAvgMonth) * 100
+                        )}
+                        %)
                       </span>
                     )}
                   </span>
@@ -673,7 +756,6 @@ export function StudentApp() {
                 Circuits de la chambre
               </h2>
               <div className="border border-neutral-200 rounded-2xl divide-y divide-neutral-100">
-                {/* Éclairage */}
                 {(() => {
                   const c = circuitMap.lighting;
                   const on = Boolean(c?.relay_on);
@@ -714,7 +796,6 @@ export function StudentApp() {
                   );
                 })()}
 
-                {/* Brasseur */}
                 {(() => {
                   const c = circuitMap.fan;
                   const on = Boolean(c?.relay_on);
@@ -753,7 +834,6 @@ export function StudentApp() {
                   );
                 })()}
 
-                {/* Prises (lecture seule) */}
                 {(() => {
                   const c = circuitMap.outlets;
                   const on = Boolean(c?.relay_on);
@@ -861,6 +941,130 @@ export function StudentApp() {
                     </div>
                   ))}
                 </div>
+              )}
+            </section>
+
+            {/* Signalement de pannes */}
+            <section className="border border-neutral-200 rounded-2xl p-4 space-y-3">
+              <div>
+                <h2 className="text-sm font-semibold">Signaler une panne</h2>
+                <p className="text-xs text-neutral-500 mt-0.5">
+                  Éclairage, brasseur, prise ou disjoncteur : votre ticket est transmis directement au
+                  service technique.
+                </p>
+              </div>
+
+              {faultLoadError ? (
+                <p className="text-xs text-amber-800 border border-amber-200 bg-amber-50 rounded-xl px-3 py-2">
+                  Module de signalement indisponible pour l’instant (migration SQL <code>fault_reports</code> requise).
+                </p>
+              ) : (
+                <>
+                  <form onSubmit={submitFaultReport} className="space-y-2.5 text-xs">
+                    <div className="grid grid-cols-2 gap-2">
+                      <select
+                        value={faultCategory}
+                        onChange={(e) => setFaultCategory(e.target.value as FaultCategory)}
+                        className="border border-neutral-300 rounded-xl px-2.5 py-2 bg-white text-black"
+                      >
+                        {(Object.keys(FAULT_CATEGORY_LABELS) as FaultCategory[]).map((cat) => (
+                          <option key={cat} value={cat}>
+                            {FAULT_CATEGORY_LABELS[cat]}
+                          </option>
+                        ))}
+                      </select>
+
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(['normale', 'urgente'] as const).map((p) => (
+                          <button
+                            key={p}
+                            type="button"
+                            onClick={() => setFaultPriority(p)}
+                            className={`rounded-xl border font-medium cursor-pointer ${
+                              faultPriority === p
+                                ? p === 'urgente'
+                                  ? 'bg-red-600 text-white border-red-600'
+                                  : 'bg-black text-white border-black'
+                                : 'bg-white text-neutral-700 border-neutral-300'
+                            }`}
+                          >
+                            {p === 'urgente' ? 'Urgente' : 'Normale'}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <textarea
+                      required
+                      minLength={5}
+                      maxLength={1000}
+                      rows={2}
+                      value={faultDescription}
+                      onChange={(e) => setFaultDescription(e.target.value)}
+                      placeholder="Ex. Le brasseur grésille et ne tourne plus depuis hier soir..."
+                      className="w-full border border-neutral-300 rounded-xl px-3 py-2 text-xs outline-none focus:border-black"
+                    />
+
+                    <button
+                      type="submit"
+                      disabled={faultBusy}
+                      className="w-full bg-black text-white rounded-xl py-2 text-xs font-medium hover:bg-neutral-800 disabled:opacity-50 cursor-pointer"
+                    >
+                      {faultBusy ? 'Envoi...' : 'Signaler au service technique'}
+                    </button>
+                  </form>
+
+                  {faultReports.length > 0 && (
+                    <div className="pt-3 border-t border-neutral-100 space-y-2">
+                      <p className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">
+                        Mes signalements ({faultReports.length})
+                      </p>
+                      <div className="space-y-2">
+                        {faultReports.map((f) => (
+                          <div
+                            key={f.id}
+                            className="border border-neutral-200 rounded-xl p-3 text-xs space-y-1 bg-neutral-50/50"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-semibold text-black">
+                                  {FAULT_CATEGORY_LABELS[f.category] ?? f.category}
+                                </span>
+                                {f.priority === 'urgente' && (
+                                  <span className="px-1.5 py-0.5 rounded-full bg-red-50 text-red-700 border border-red-200 text-[10px] font-medium">
+                                    Urgente
+                                  </span>
+                                )}
+                              </div>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-medium border shrink-0 ${
+                                  f.status === 'resolu'
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                    : f.status === 'en_cours'
+                                      ? 'bg-black text-white border-black'
+                                      : f.status === 'rejete'
+                                        ? 'bg-neutral-100 text-neutral-600 border-neutral-200'
+                                        : 'bg-amber-50 text-amber-800 border-amber-200'
+                                }`}
+                              >
+                                {FAULT_STATUS_LABELS[f.status] ?? f.status}
+                              </span>
+                            </div>
+                            <p className="text-neutral-700">{f.description}</p>
+                            {f.admin_note && (
+                              <p className="text-[11px] text-neutral-800 bg-white border border-neutral-200 rounded-lg px-2.5 py-1.5 mt-1">
+                                <strong>Réponse technique :</strong> {f.admin_note}
+                              </p>
+                            )}
+                            <p className="text-[10px] text-neutral-400">
+                              {formatRelativeTime(f.updated_at || f.created_at, nowMs)}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
             </section>
 

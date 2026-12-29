@@ -20,6 +20,31 @@ export type ZoneType = 'dorm_room' | 'study_room';
 export type CircuitCode = 'lighting' | 'fan' | 'outlets';
 export type PresenceState = 'present' | 'absent' | 'unknown';
 export type AlertSeverity = 'info' | 'warning' | 'critical';
+export type FaultCategory =
+  | 'eclairage'
+  | 'brasseur'
+  | 'prises'
+  | 'coupure'
+  | 'compteur'
+  | 'autre';
+export type FaultPriority = 'normale' | 'urgente';
+export type FaultStatus = 'ouvert' | 'en_cours' | 'resolu' | 'rejete';
+
+export const FAULT_CATEGORY_LABELS: Record<FaultCategory, string> = {
+  eclairage: 'Éclairage',
+  brasseur: 'Brasseur',
+  prises: 'Prises murales',
+  coupure: 'Coupure / Disjoncteur',
+  compteur: 'Compteur / Affichage',
+  autre: 'Autre panne',
+};
+
+export const FAULT_STATUS_LABELS: Record<FaultStatus, string> = {
+  ouvert: 'Ouvert',
+  en_cours: 'En cours',
+  resolu: 'Résolu',
+  rejete: 'Rejeté',
+};
 
 export interface Profile {
   id: string;
@@ -33,6 +58,8 @@ export interface Profile {
 export interface Meter {
   id: string;
   owner_id: string | null;
+  assigned_email?: string | null;
+  phone_sms?: string | null;
   device_uid: string;
   label: string;
   building: string;
@@ -121,6 +148,21 @@ export interface QuotaAdjustment {
   reason: string;
   affected_count: number;
   created_at: string;
+}
+
+export interface FaultReport {
+  id: string;
+  meter_id: string;
+  reported_by: string;
+  category: FaultCategory;
+  priority: FaultPriority;
+  description: string;
+  status: FaultStatus;
+  admin_note: string | null;
+  handled_by: string | null;
+  created_at: string;
+  updated_at: string;
+  resolved_at: string | null;
 }
 
 export interface HourlyProfile {
