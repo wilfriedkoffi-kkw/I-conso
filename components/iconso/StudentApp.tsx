@@ -695,18 +695,16 @@ export function StudentApp() {
                 onClick={() => void enableNotifications()}
                 title={
                   notifPerm === 'granted'
-                    ? 'Notifications activées (cliquer pour vérifier)'
+                    ? 'Notifications activées'
                     : 'Activer les notifications'
                 }
-                className="relative border border-neutral-200 rounded-lg p-1.5 text-neutral-700 hover:bg-neutral-50 cursor-pointer"
+                className={`border rounded-lg p-1.5 transition-colors cursor-pointer ${
+                  notifPerm === 'granted'
+                    ? 'bg-black border-black text-white hover:bg-neutral-800'
+                    : 'border-neutral-200 text-neutral-700 hover:bg-neutral-50'
+                }`}
               >
                 <BellIcon className="w-4 h-4" />
-                {notifPerm === 'granted' && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-emerald-500"
-                  />
-                )}
               </button>
               <button
                 type="button"
