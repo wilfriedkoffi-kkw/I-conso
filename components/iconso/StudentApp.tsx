@@ -83,6 +83,7 @@ export function StudentApp() {
 
   const [notifPerm, setNotifPerm] = useState<string>('default');
   const [nowMs, setNowMs] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
   const seenAlertsRef = useRef<Set<string>>(new Set());
   const swRegRef = useRef<ServiceWorkerRegistration | null>(null);
 
@@ -287,6 +288,41 @@ export function StudentApp() {
     setFaultReports((faultRes.data as FaultReport[] | null) ?? []);
     setHourly((hrRes.data as HourlyProfile[] | null) ?? []);
   }, [showNotice]);
+
+  const handleRefresh = useCallback(async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      const sb = getSupabase();
+      if (!sb) return;
+      if (selectedMeterId) {
+        const [meterRes, avgRes] = await Promise.all([
+          sb.from('meters').select('*').eq('id', selectedMeterId).maybeSingle(),
+          sb.rpc('get_campus_average_kwh'),
+          loadMeterDetails(selectedMeterId),
+        ]);
+        if (meterRes.error) {
+          showNotice('err', `Actualisation impossible : ${meterRes.error.message}`);
+          return;
+        }
+        if (meterRes.data) {
+          const updated = meterRes.data as Meter;
+          setDormMeters((prev) => prev.map((m) => (m.id === updated.id ? { ...m, ...updated } : m)));
+        }
+        if (!avgRes.error && avgRes.data != null && Number.isFinite(Number(avgRes.data))) {
+          setCampusAvgRpc(Number(avgRes.data));
+        }
+        showNotice('ok', 'Données actualisées.');
+      } else if (userId) {
+        await loadMeters(userId);
+        showNotice('ok', 'Données actualisées.');
+      }
+    } catch (err) {
+      showNotice('err', err instanceof Error ? err.message : 'Actualisation impossible.');
+    } finally {
+      setRefreshing(false);
+    }
+  }, [refreshing, selectedMeterId, userId, loadMeterDetails, loadMeters, showNotice]);
 
   useEffect(() => {
     if (!userId) return;
@@ -657,22 +693,29 @@ export function StudentApp() {
               <button
                 type="button"
                 onClick={() => void enableNotifications()}
-                title="Activer les notifications"
-                className={`border rounded-lg p-1.5 cursor-pointer ${
+                title={
                   notifPerm === 'granted'
-                    ? 'border-emerald-200 text-emerald-700 bg-emerald-50'
-                    : 'border-neutral-200 text-neutral-700 hover:bg-neutral-50'
-                }`}
+                    ? 'Notifications activées (cliquer pour vérifier)'
+                    : 'Activer les notifications'
+                }
+                className="relative border border-neutral-200 rounded-lg p-1.5 text-neutral-700 hover:bg-neutral-50 cursor-pointer"
               >
                 <BellIcon className="w-4 h-4" />
+                {notifPerm === 'granted' && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-emerald-500"
+                  />
+                )}
               </button>
               <button
                 type="button"
-                onClick={() => selectedMeter && void loadMeterDetails(selectedMeter.id)}
-                title="Actualiser"
-                className="border border-neutral-200 rounded-lg p-1.5 text-neutral-700 hover:bg-neutral-50 cursor-pointer"
+                onClick={() => void handleRefresh()}
+                disabled={refreshing}
+                title="Actualiser les données"
+                className="border border-neutral-200 rounded-lg p-1.5 text-neutral-700 hover:bg-neutral-50 disabled:opacity-60 cursor-pointer"
               >
-                <RefreshIcon className="w-4 h-4" />
+                <RefreshIcon className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
               </button>
               <button
                 type="button"
