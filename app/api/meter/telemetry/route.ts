@@ -257,10 +257,12 @@ export async function POST(req: NextRequest) {
     ]);
 
     const dbCircuits: Record<CircuitCode, boolean> = { lighting: true, fan: true, outlets: true };
+    const existingCircuitCodes = new Set<CircuitCode>();
     for (const row of circuitRows ?? []) {
       const code = String(row.code);
       if (code === 'lighting' || code === 'fan' || code === 'outlets') {
         dbCircuits[code] = Boolean(row.relay_on);
+        existingCircuitCodes.add(code);
       }
     }
 
@@ -513,7 +515,21 @@ export async function POST(req: NextRequest) {
         (c.code === 'fan' && rt.prev_fan_on !== reportedOn.fan) ||
         (c.code === 'outlets' && rt.prev_outlets_on !== reportedOn.outlets);
 
-      if (relayNeedsDbUpdate || reportedChanged || faulty || nowMs - lastLogMs >= LOG_INTERVAL_MS) {
+      const isMissing = !existingCircuitCodes.has(c.code);
+      if (isMissing) {
+        const initRelay =
+          techLocked || (c.code !== 'lighting' && nextQuotaExhausted) ? false : reportedOn[c.code];
+        const { error: insCirErr } = await supabase.from('meter_circuits').insert({
+          meter_id: meterId,
+          code: c.code,
+          label: c.code === 'outlets' ? 'Prises murales' : c.label,
+          relay_on: initRelay,
+          last_power_w: Number(c.power.toFixed(2)),
+          fault_flag: faulty ? 'power_while_off' : null,
+          last_changed_at: nowIso,
+        });
+        if (!insCirErr) existingCircuitCodes.add(c.code);
+      } else if (relayNeedsDbUpdate || reportedChanged || faulty || nowMs - lastLogMs >= LOG_INTERVAL_MS) {
         await supabase
           .from('meter_circuits')
           .update({

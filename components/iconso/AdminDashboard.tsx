@@ -91,6 +91,7 @@ export function AdminDashboard() {
   // Édition chambre / changement d'email occupant
   const [editDraft, setEditDraft] = useState<RoomEditDraft | null>(null);
   const [roomEditBusy, setRoomEditBusy] = useState(false);
+  const [deletingRoomId, setDeletingRoomId] = useState<string | null>(null);
 
   // Formulaire ajustement quota
   const [scope, setScope] = useState<'campus' | 'building' | 'room'>('campus');
@@ -206,6 +207,14 @@ export function AdminDashboard() {
     const ch = sb
       .channel('iconso-admin-live')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'meters' }, (payload) => {
+        if (payload.eventType === 'DELETE') {
+          const oldId = (payload.old as { id?: string })?.id;
+          if (oldId) {
+            setMeters((prev) => prev.filter((m) => m.id !== oldId));
+            setCircuits((prev) => prev.filter((c) => c.meter_id !== oldId));
+          }
+          return;
+        }
         const row = payload.new as Meter;
         if (!row?.id) return;
         setMeters((prev) => {
@@ -215,6 +224,11 @@ export function AdminDashboard() {
         });
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'meter_circuits' }, (payload) => {
+        if (payload.eventType === 'DELETE') {
+          const oldId = (payload.old as { id?: string })?.id;
+          if (oldId) setCircuits((prev) => prev.filter((c) => c.id !== oldId));
+          return;
+        }
         const row = payload.new as MeterCircuit;
         if (!row?.id) return;
         setCircuits((prev) => {
@@ -360,22 +374,55 @@ export function AdminDashboard() {
     });
   }
 
+  async function getValidToken(forceRefresh = false): Promise<string | null> {
+    const sb = getSupabase();
+    if (!sb) return null;
+    if (!forceRefresh) {
+      const { data: sess } = await sb.auth.getSession();
+      const current = sess.session;
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (current?.access_token && (!current.expires_at || current.expires_at > nowSec + 60)) {
+        return current.access_token;
+      }
+    }
+    const { data: refreshed, error } = await sb.auth.refreshSession();
+    if (error || !refreshed.session?.access_token) {
+      return null;
+    }
+    return refreshed.session.access_token;
+  }
+
+  async function fetchAdminRooms(url: string, init: RequestInit): Promise<Response | null> {
+    let token = await getValidToken(false);
+    if (!token) {
+      showNotice('err', 'Session expirée : déconnecte-toi puis reconnecte-toi sur /admin.');
+      return null;
+    }
+    const buildHeaders = (t: string): Record<string, string> => {
+      const out: Record<string, string> = {};
+      if (init.headers) {
+        new Headers(init.headers).forEach((v, k) => {
+          out[k] = v;
+        });
+      }
+      out.Authorization = `Bearer ${t}`;
+      return out;
+    };
+    let res = await fetch(url, { ...init, headers: buildHeaders(token) });
+    if (res.status === 401) {
+      token = await getValidToken(true);
+      if (!token) {
+        showNotice('err', 'Session invalide ou expirée : déconnecte-toi puis reconnecte-toi sur /admin.');
+        return null;
+      }
+      res = await fetch(url, { ...init, headers: buildHeaders(token) });
+    }
+    return res;
+  }
+
   async function handleCreateRoom(e: FormEvent) {
     e.preventDefault();
-    const sb = getSupabase();
-    if (!sb || !userId) return;
-    const { data: sess } = await sb.auth.getSession();
-    let token = sess.session?.access_token;
-    if (!token) {
-      const refreshed = await sb.auth.refreshSession();
-      token = refreshed.data.session?.access_token;
-    }
-    if (!token) {
-      const msg = 'Session expirée, reconnecte-toi.';
-      setRoomCreateMsg({ type: 'err', text: msg });
-      showNotice('err', msg);
-      return;
-    }
+    if (!userId) return;
 
     const quotaVal = Number(newQuota);
     if (!Number.isFinite(quotaVal) || quotaVal <= 0) {
@@ -388,12 +435,9 @@ export function AdminDashboard() {
     setRoomCreateMsg(null);
     setRoomCreateBusy(true);
     try {
-      const res = await fetch('/api/admin/rooms', {
+      const res = await fetchAdminRooms('/api/admin/rooms', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           building: newBuilding.trim(),
           room_label: newRoomLabel.trim(),
@@ -407,7 +451,14 @@ export function AdminDashboard() {
           is_simulated: newSimulated,
         }),
       });
-      const data = (await res.json()) as { error?: string; invited?: boolean };
+      if (!res) {
+        setRoomCreateMsg({
+          type: 'err',
+          text: 'Session expirée : déconnecte-toi puis reconnecte-toi sur /admin.',
+        });
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as { error?: string; invited?: boolean };
       if (!res.ok) {
         const msg = `Erreur ${res.status} : ${data.error ?? 'Échec de création de la chambre.'}`;
         setRoomCreateMsg({ type: 'err', text: msg });
@@ -438,12 +489,10 @@ export function AdminDashboard() {
   async function handleSaveRoom(e: FormEvent) {
     e.preventDefault();
     if (!editDraft || !userId) return;
-    const sb = getSupabase();
-    if (!sb) return;
-    const { data: sess } = await sb.auth.getSession();
-    const token = sess.session?.access_token;
-    if (!token) {
-      showNotice('err', 'Session expirée, reconnecte-toi.');
+
+    const nextDeviceUid = editDraft.device_uid.trim();
+    if (!nextDeviceUid) {
+      showNotice('err', 'L’ID ESP32 ne peut pas être vide.');
       return;
     }
 
@@ -458,7 +507,7 @@ export function AdminDashboard() {
       meter_id: editDraft.meter_id,
       building: editDraft.building.trim(),
       room_label: editDraft.room_label.trim(),
-      device_uid: editDraft.device_uid.trim(),
+      device_uid: nextDeviceUid,
       monthly_quota_kwh: quotaVal,
       phone: editDraft.phone.trim(),
     };
@@ -470,15 +519,13 @@ export function AdminDashboard() {
 
     setRoomEditBusy(true);
     try {
-      const res = await fetch('/api/admin/rooms', {
+      const res = await fetchAdminRooms('/api/admin/rooms', {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = (await res.json()) as { error?: string; invited?: boolean };
+      if (!res) return;
+      const data = (await res.json().catch(() => ({}))) as { error?: string; invited?: boolean };
       if (!res.ok) {
         showNotice('err', data.error ?? 'Échec de mise à jour.');
         return;
@@ -495,6 +542,50 @@ export function AdminDashboard() {
       showNotice('err', 'Erreur réseau lors de la mise à jour.');
     } finally {
       setRoomEditBusy(false);
+    }
+  }
+
+  async function handleDeleteRoom(room: {
+    id: string;
+    building?: string | null;
+    room_label?: string | null;
+    device_uid: string;
+  }) {
+    if (!userId) return;
+    const displayName =
+      `${room.building ?? ''} · ${room.room_label ?? ''}`.replace(/^\s*·\s*|\s*·\s*$/g, '') ||
+      room.device_uid;
+
+    const ok = window.confirm(
+      `Supprimer définitivement « ${displayName} » (${room.device_uid}) ?\n\n` +
+        `Les mesures, circuits, alertes et demandes liés seront supprimés. ` +
+        `Le compte email étudiant éventuel est conservé.`
+    );
+    if (!ok) return;
+
+    setDeletingRoomId(room.id);
+    try {
+      const res = await fetchAdminRooms(
+        `/api/admin/rooms?id=${encodeURIComponent(room.id)}`,
+        { method: 'DELETE' }
+      );
+      if (!res) return;
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        showNotice('err', data.error ?? `Échec suppression (${res.status}).`);
+        return;
+      }
+      if (editDraft?.meter_id === room.id) {
+        setEditDraft(null);
+      }
+      setMeters((prev) => prev.filter((m) => m.id !== room.id));
+      setCircuits((prev) => prev.filter((c) => c.meter_id !== room.id));
+      showNotice('ok', `« ${displayName} » supprimée.`);
+      void loadAll(userId);
+    } catch {
+      showNotice('err', 'Erreur réseau lors de la suppression.');
+    } finally {
+      setDeletingRoomId(null);
     }
   }
 
@@ -649,7 +740,7 @@ export function AdminDashboard() {
   async function signOut() {
     const sb = getSupabase();
     if (!sb) return;
-    await sb.auth.signOut();
+    await sb.auth.signOut({ scope: 'local' });
     setUserId(null);
     setProfile(null);
   }
@@ -1342,6 +1433,14 @@ export function AdminDashboard() {
                                 >
                                   QR
                                 </Link>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteRoom(m)}
+                                  disabled={deletingRoomId === m.id}
+                                  className="border border-red-300 text-red-700 rounded-lg px-2.5 py-1 text-[11px] font-medium hover:bg-red-50 disabled:opacity-50 cursor-pointer"
+                                >
+                                  {deletingRoomId === m.id ? '...' : 'Supprimer'}
+                                </button>
                               </div>
                             </td>
                           </tr>

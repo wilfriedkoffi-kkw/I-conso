@@ -273,6 +273,9 @@ export function StudentApp() {
         .eq('meter_id', meterId),
     ]);
 
+    if (cirRes.error) {
+      showNotice('err', `Lecture des circuits impossible : ${cirRes.error.message}`);
+    }
     setCircuits((cirRes.data as MeterCircuit[] | null) ?? []);
     const nextAlerts = (alertRes.data as AlertItem[] | null) ?? [];
     for (const a of nextAlerts) seenAlertsRef.current.add(a.id);
@@ -282,7 +285,7 @@ export function StudentApp() {
     setFaultLoadError(Boolean(faultRes.error));
     setFaultReports((faultRes.data as FaultReport[] | null) ?? []);
     setHourly((hrRes.data as HourlyProfile[] | null) ?? []);
-  }, []);
+  }, [showNotice]);
 
   useEffect(() => {
     if (!userId) return;
@@ -437,7 +440,26 @@ export function StudentApp() {
       showNotice('err', error.message);
       return;
     }
-    setCircuits((prev) => prev.map((c) => (c.code === code ? { ...c, relay_on: nextOn } : c)));
+    let confirmed = circuits.some((c) => c.code === code);
+    if (confirmed) {
+      setCircuits((prev) => prev.map((c) => (c.code === code ? { ...c, relay_on: nextOn } : c)));
+    } else {
+      const { data: freshRows } = await sb
+        .from('meter_circuits')
+        .select('*')
+        .eq('meter_id', selectedMeter.id)
+        .order('code', { ascending: true });
+      const list = (freshRows as MeterCircuit[] | null) ?? [];
+      setCircuits(list);
+      confirmed = list.some((c) => c.code === code && c.relay_on === nextOn);
+    }
+    if (!confirmed) {
+      showNotice(
+        'err',
+        `Commande envoyée, mais le circuit « ${code} » est introuvable ou inaccessible dans meter_circuits.`
+      );
+      return;
+    }
     showNotice('ok', `${code === 'lighting' ? 'Éclairage' : 'Brasseur'} ${nextOn ? 'allumé' : 'coupé'}.`);
   }
 
@@ -532,7 +554,7 @@ export function StudentApp() {
   async function signOut() {
     const sb = getSupabase();
     if (!sb) return;
-    await sb.auth.signOut();
+    await sb.auth.signOut({ scope: 'local' });
     setUserId(null);
     setProfile(null);
     setDormMeters([]);

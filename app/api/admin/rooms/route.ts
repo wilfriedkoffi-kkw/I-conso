@@ -300,6 +300,23 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const { data: existingCir } = await supabaseAdmin
+      .from('meter_circuits')
+      .select('code')
+      .eq('meter_id', data.id);
+    const existingCodes = new Set((existingCir ?? []).map((c) => String(c.code)));
+    const defaultCircuits = [
+      { meter_id: data.id, code: 'lighting', label: 'Éclairage', relay_on: true, last_power_w: 0 },
+      { meter_id: data.id, code: 'fan', label: 'Brasseur', relay_on: true, last_power_w: 0 },
+      { meter_id: data.id, code: 'outlets', label: 'Prises murales', relay_on: true, last_power_w: 0 },
+    ].filter((c) => !existingCodes.has(c.code));
+    if (defaultCircuits.length > 0) {
+      const { error: cirErr } = await supabaseAdmin.from('meter_circuits').insert(defaultCircuits);
+      if (cirErr) {
+        console.error('[POST /api/admin/rooms] meter_circuits.insert:', cirErr.message);
+      }
+    }
+
     return NextResponse.json({ room: data, invited: account.invited }, { status: 201 });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Erreur serveur.';
@@ -340,7 +357,16 @@ export async function PATCH(req: NextRequest) {
 
     if (body.building !== undefined) updates.building = building;
     if (body.room_label !== undefined) updates.room_label = roomLabel;
-    if (body.device_uid !== undefined) updates.device_uid = String(body.device_uid).trim();
+    if (body.device_uid !== undefined) {
+      const nextUid = String(body.device_uid).trim();
+      if (!nextUid) {
+        return NextResponse.json(
+          { error: 'L’ID ESP32 ne peut pas être vide.' },
+          { status: 400 }
+        );
+      }
+      updates.device_uid = nextUid;
+    }
     if (body.label !== undefined) updates.label = String(body.label).trim();
     if (body.phone !== undefined) updates.phone_sms = String(body.phone).trim();
 
@@ -375,6 +401,12 @@ export async function PATCH(req: NextRequest) {
       .single();
 
     if (error) {
+      if (error.code === '23505') {
+        return NextResponse.json(
+          { error: 'Cet ID ESP32 est déjà utilisé par une autre chambre ou salle.' },
+          { status: 409 }
+        );
+      }
       return NextResponse.json(
         { error: formatAdminErr('meters.update', error.message, keyKind) },
         { status: 400 }
@@ -385,5 +417,51 @@ export async function PATCH(req: NextRequest) {
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Erreur serveur.';
     return NextResponse.json({ error: msg }, { status: 400 });
+  }
+}
+
+export async function DELETE(req: NextRequest) {
+  try {
+    const auth = await requireTechAdmin(req);
+    if ('error' in auth) {
+      return NextResponse.json({ error: auth.error }, { status: auth.status });
+    }
+
+    const meterId = (
+      req.nextUrl.searchParams.get('id') ??
+      req.nextUrl.searchParams.get('meter_id') ??
+      ''
+    ).trim();
+
+    if (!meterId) {
+      return NextResponse.json({ error: 'Paramètre id manquant.' }, { status: 400 });
+    }
+
+    const { client: supabaseAdmin, keyKind } = createAdminClient();
+    const { data, error } = await supabaseAdmin
+      .from('meters')
+      .delete()
+      .eq('id', meterId)
+      .select('id, building, room_label, device_uid')
+      .maybeSingle();
+
+    if (error) {
+      return NextResponse.json(
+        { error: formatAdminErr('meters.delete', error.message, keyKind) },
+        { status: error.code === '23503' ? 409 : 400 }
+      );
+    }
+
+    if (!data) {
+      return NextResponse.json(
+        { error: 'Chambre ou salle introuvable.' },
+        { status: 404 }
+      );
+    }
+
+    return NextResponse.json({ ok: true, deleted: data });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Erreur serveur.';
+    return NextResponse.json({ error: msg }, { status: 500 });
   }
 }
