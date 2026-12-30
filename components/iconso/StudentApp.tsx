@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import Link from 'next/link';
 import {
   FAULT_CATEGORY_LABELS,
   FAULT_STATUS_LABELS,
@@ -643,6 +644,16 @@ export function StudentApp() {
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              {profile?.role === 'tech_admin' && (
+                <Link
+                  href="/admin"
+                  title="Retour au tableau de bord admin"
+                  className="inline-flex items-center gap-1 rounded-lg bg-black text-white px-2.5 py-1.5 text-xs font-semibold hover:bg-neutral-800 whitespace-nowrap transition-colors"
+                >
+                  <span aria-hidden="true">&larr;</span>
+                  <span>Admin</span>
+                </Link>
+              )}
               <button
                 type="button"
                 onClick={() => void enableNotifications()}
